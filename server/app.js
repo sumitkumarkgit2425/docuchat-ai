@@ -37,6 +37,7 @@ const configuredOrigins = (process.env.CLIENT_ORIGIN || "")
 const allowedOrigins = [
   ...new Set([
     ...configuredOrigins,
+    "https://ai-pdf-chatbot-xi.vercel.app",
     "http://localhost:5173",
     "http://127.0.0.1:5173",
   ]),

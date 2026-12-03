@@ -2,6 +2,108 @@
 
 A full-stack Retrieval-Augmented Generation (RAG) web application that lets users upload PDF documents, index their content into semantic vector embeddings, and have grounded Q&A conversations with their documents.
 
+**Live Demo:** [https://ai-pdf-chatbot-xi.vercel.app/](https://ai-pdf-chatbot-xi.vercel.app/)
+
+## Deep Architecture
+
+```mermaid
+flowchart TB
+    subgraph Client["Frontend Client (React 19 + Vite on Vercel)"]
+        UI["Pages: Login / Signup / Forgot & Reset Password / UploadPage / ChatPage"]
+        AuthCtx["AuthProvider (useAuth.jsx)\nlocalStorage JWT + sessionStorage activeDocument"]
+        UploadUI["UploadBox.jsx\nClient PDF & 10 MB validation + progress"]
+        SidebarUI["Sidebar.jsx\nDocument list, switcher & delete"]
+        ChatUI["ChatBox.jsx\nPrompt suggestions, message history & Markdown"]
+        Axios["api.js (Axios)\nInjects Bearer JWT & dispatches auth:expired on 401/403"]
+
+        UI --> AuthCtx
+        UI --> UploadUI
+        UI --> SidebarUI
+        UI --> ChatUI
+        AuthCtx --> Axios
+        UploadUI --> Axios
+        SidebarUI --> Axios
+        ChatUI --> Axios
+    end
+
+    subgraph Gateway["Express 5 API Gateway (server/app.js)"]
+        CORS["CORS Middleware\nCLIENT_ORIGIN + ai-pdf-chatbot-xi.vercel.app + localhost:5173"]
+        Parsers["JSON Body Parser (1 MB) & URL-encoded"]
+        AuthMW["authMiddleware.js\nVerifies JWT Bearer token -> req.user"]
+        UploadMW["uploadMiddleware.js (Multer)\nDisk temp storage, .pdf MIME/ext, 10 MB / 1 file"]
+        ErrMW["errorMiddleware.js\nnotFound (404) & errorHandler (413/4xx/500)"]
+
+        CORS --> Parsers
+    end
+
+    Axios -->|"HTTPS / REST JSON & multipart/form-data"| CORS
+
+    subgraph AuthFlow["Authentication & Password Reset (/api/auth)"]
+        AuthCtrl["authController.js"]
+        Bcrypt["bcryptjs (12 rounds) + JWT (24h)"]
+        RateLimit["In-Memory Rate Limiter\n3 reset requests / 15 min per IP+email"]
+        ResetTok["SHA-256 Reset Token (32 bytes, 15 min TTL)"]
+        ResendAPI["Resend Email API\nSends /reset-password?token=... link"]
+        UsersDB[("server/db/users.json")]
+
+        Parsers -->|"/api/auth/*"| AuthCtrl
+        AuthCtrl --> Bcrypt
+        AuthCtrl --> RateLimit
+        RateLimit --> ResetTok
+        ResetTok --> ResendAPI
+        AuthCtrl <--> UsersDB
+    end
+
+    subgraph IngestFlow["PDF Ingestion & Indexing Pipeline (/api/upload)"]
+        UploadCtrl["uploadController.js\nDuplicate check (name + size per user)"]
+        PDFSvc["pdfService.js\n%PDF- magic-byte check + pdf-parse"]
+        Chunker["utils/chunks.js\nRecursiveCharacterTextSplitter (500 chars, 50 overlap)"]
+        EmbedSvc["embeddingService.js\nHugging Face BAAI/bge-small-en-v1.5"]
+        VecStore["pineconeService.js (storeVectors)\nRecords keyed as documentId-chunk-i"]
+        TempClean["fs.unlink(req.file.path) in finally"]
+        DocsDB[("server/db/documents.json")]
+
+        Parsers -->|"/api/upload"| AuthMW --> UploadMW --> UploadCtrl
+        UploadCtrl --> PDFSvc --> Chunker --> EmbedSvc --> VecStore
+        UploadCtrl --> DocsDB
+        UploadCtrl --> TempClean
+    end
+
+    subgraph RagFlow["RAG Retrieval & Grounded Chat (/api/chat)"]
+        ChatCtrl["chatController.js\nDoc ownership check + 4000-char limit"]
+        QEmbed["queryEmbeddingService.js\nHugging Face BAAI/bge-small-en-v1.5 embedQuery"]
+        SearchSvc["searchService.js\nParallel/fallback retrieval (topK = 8, userId + documentId filter)"]
+        Merge["mergeMatches()\nDeduplicates by documentId:chunkIndex, keeps highest score"]
+        LLMSvc["llmService.js\nmeta-llama/Llama-3.1-8B-Instruct (max_tokens: 500)"]
+
+        Parsers -->|"/api/chat"| AuthMW --> ChatCtrl
+        ChatCtrl <--> DocsDB
+        ChatCtrl --> QEmbed --> SearchSvc --> Merge --> LLMSvc
+    end
+
+    subgraph DocMgmt["Document Management (/api/documents)"]
+        DocCtrl["documentController.js\nlistDocuments & deleteDocument"]
+        Parsers -->|"/api/documents/*"| AuthMW --> DocCtrl
+        DocCtrl <--> DocsDB
+    end
+
+    subgraph Storage["Vector & Inference Backends"]
+        Pinecone[("Pinecone Index\nBatch upsert (100/batch) + metadata filter")]
+        LocalVec[("localVectorService.js -> server/db/vectors.json\nCosine similarity fallback & durable local mirror")]
+        HFAPI["Hugging Face Inference API"]
+
+        EmbedSvc --> HFAPI
+        QEmbed --> HFAPI
+        LLMSvc --> HFAPI
+        VecStore -->|"Always mirrors locally"| LocalVec
+        VecStore -->|"Upsert batches"| Pinecone
+        SearchSvc -->|"Query remote"| Pinecone
+        SearchSvc -->|"Query / Fallback on outage"| LocalVec
+        DocCtrl -->|"deleteDocumentVectors"| Pinecone
+        DocCtrl -->|"deleteLocalVectors"| LocalVec
+    end
+```
+
 ## Features
 
 - **User Authentication & Password Reset**: Sign up, log in, JWT-protected sessions (`/api/auth/me`), and email-based password reset via Resend.
